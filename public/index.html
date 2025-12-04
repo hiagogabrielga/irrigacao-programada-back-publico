@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Painel de Controladores ESP8266</title>
+  <style>
+    body {
+      font-family: "Segoe UI", sans-serif;
+      background: #0d1117;
+      color: #c9d1d9;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      height: 100vh;
+    }
+    header {
+      background: #161b22;
+      padding: 10px 20px;
+      width: 100%;
+      text-align: center;
+      font-weight: bold;
+      border-bottom: 1px solid #30363d;
+    }
+    main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px;
+      width: 100%;
+      max-width: 900px;
+    }
+    #status {
+      padding: 8px 16px;
+      border-radius: 6px;
+      margin-bottom: 10px;
+      font-weight: bold;
+    }
+    #status.online { background: #238636; }
+    #status.offline { background: #da3633; }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      margin-top: 10px;
+      background: #161b22;
+    }
+    th, td {
+      border: 1px solid #30363d;
+      padding: 8px;
+      text-align: left;
+    }
+    th { background: #21262d; font-weight: 600; }
+    #log {
+      background: #0d1117;
+      width: 100%;
+      height: 150px;
+      margin-top: 15px;
+      overflow-y: auto;
+      font-family: monospace;
+      border: 1px solid #30363d;
+      padding: 8px;
+    }
+    #actions {
+      display: flex;
+      gap: 10px;
+      margin-top: 15px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    input, button {
+      padding: 8px;
+      border-radius: 4px;
+      border: 1px solid #30363d;
+      background: #0d1117;
+      color: #c9d1d9;
+    }
+    button {
+      background: #238636;
+      border: none;
+      cursor: pointer;
+      font-weight: bold;
+    }
+    button:disabled {
+      background: #30363d;
+      cursor: not-allowed;
+    }
+  </style>
+</head>
+<body>
+  <header>📡 Painel de Controladores ESP8266</header>
+
+  <main>
+    <div id="actions">
+      <button id="loginBtn">Login</button>
+      <button id="connectBtn" disabled>Conectar WS</button>
+      <button id="disconnectBtn" disabled>Desconectar WS</button>
+    </div>
+
+    <div id="status" class="offline">Desconectado</div>
+
+    <table id="devices">
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Ativo</th>
+          <th>Umidade</th>
+          <th>Status</th>
+          <th>Aberto</th>
+          <th>Ações</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+
+    <div id="log"></div>
+  </main>
+
+  <script>
+    // 🧠 Configurações
+    const BASE_URL = "https://irrigacao.dev.vilhena.ifro.edu.br/api"; // ajuste se necessário
+    let ws = null;
+    let controllers = [];
+    let jwtToken = null;
+
+    // 🔧 Elementos DOM
+    const logBox = document.getElementById("log");
+    const statusBox = document.getElementById("status");
+    const tbody = document.querySelector("#devices tbody");
+    const loginBtn = document.getElementById("loginBtn");
+    const connectBtn = document.getElementById("connectBtn");
+    const disconnectBtn = document.getElementById("disconnectBtn");
+    const userIdInput = document.getElementById("userIdInput");
+
+    // Funções utilitárias
+    function log(msg) {
+      const time = new Date().toLocaleTimeString();
+      logBox.textContent += `[${time}] ${msg}\n`;
+      logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    function renderControllers() {
+      tbody.innerHTML = controllers.map(ctrl => `
+        <tr>
+          <td>${ctrl.Id}</td>
+          <td>${ctrl.Ativo ? "✅" : "❌"}</td>
+          <td>${ctrl.Umidade ?? "-"}</td>
+          <td>${ctrl.Status ? "Ligado" : "Desligado"}</td>
+          <td>${ctrl.Aberto ? "Sim" : "Não"}</td>
+          <td>
+            <input type="number" min="1" placeholder="segundos" id="time-${ctrl.Id}" style="width:70px;" ${!ctrl.Ativo ? "disabled" : ""}>
+            <button ${!ctrl.Ativo ? "disabled" : ""} onclick="sendOpenCommand('${ctrl.Id}')">Abrir</button>
+            <button ${!ctrl.Ativo ? "disabled" : ""} onclick="toggleStatusCommand('${ctrl.Id}')">Alterar Status</button>
+            <button ${!ctrl.Ativo ? "disabled" : ""} onclick="sendCloseCommand('${ctrl.Id}')">Fechar</button>
+          </td>
+        </tr>
+      `).join("");
+    }
+
+    async function login() {
+      try {
+        log("🔐 Fazendo login...");
+        const res = await fetch(`${BASE_URL}/auth`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify({
+            email: "----",
+            senha: "---"
+          })
+        });
+        if (!res.ok) throw new Error("Falha no login");
+
+        const json = await res.json();
+        jwtToken = json?.token; // se sua API retorna token no corpo
+        log("✅ Login bem-sucedido.");
+        await fetchControllers();
+        connectBtn.disabled = false;
+      } catch (err) {
+        log("❌ Erro no login: " + err.message);
+      }
+    }
+
+    async function fetchControllers() {
+      const res = await fetch(`${BASE_URL}/controlador/user`, { credentials: "include" });
+      const json = await res.json();
+      if (json.success) {
+        controllers = json.payload.map(c => ({
+          Id: c.Id,
+          Nome: c.Nome ?? "",
+          Ativo: !!c.Ativo,
+          TipoAtivacao: c.TipoAtivacao ?? 0,
+          ValorAtivacao: c.ValorAtivacao ?? 0.0,
+          Umidade: 0,
+          Status: true,
+          Aberto: false
+        }));
+        renderControllers();
+        log(`📋 ${controllers.length} controladores carregados.`);
+      } else {
+        log("⚠️ Falha ao carregar controladores.");
+      }
+    }
+
+    function connectWS() {
+      const wsUrl = BASE_URL.replace(/^http/, "ws") + '/';
+      ws = new WebSocket(wsUrl);
+
+      ws.onopen = () => {
+        log("✅ WebSocket conectado (autenticado).");
+        statusBox.textContent = "Conectado";
+        statusBox.className = "online";
+        connectBtn.disabled = true;
+        disconnectBtn.disabled = false;
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          
+          switch (msg.type) {
+            case "device_data": {
+              const data = msg.payload;
+              const ctrl = controllers.find(c => c.Id === data.Id);
+              if (ctrl) {
+                ctrl.Status = data.IsEnabled;
+                ctrl.Aberto = data.IsOpen;
+                ctrl.Umidade = data.LastMoisturePercent;
+                ctrl.Ativo = true;
+                renderControllers();
+                log(`📦 Atualização de ${data.Id}`);
+              }
+              break;
+            }
+            case "status": {
+              const data = msg.payload;
+              const ctrl = controllers.find(c => c.Id === data.Id);
+              if (ctrl) {
+                ctrl.Ativo = data.Status;
+                const ctrl1 = controllers.find(c => c.Id === data.Id);
+                renderControllers();
+                log(`📦 Status atualizado de ${data.Id}`);
+              }
+              break;
+            }
+            default:
+              log(`ℹ️ WS: ${event.data}`);
+          }
+        } catch (e) {
+          log("⚠️ Erro ao processar WS: " + e.message);
+        }
+      };
+
+      ws.onclose = () => {
+        log("🔴 WebSocket desconectado.");
+        statusBox.textContent = "Desconectado";
+        statusBox.className = "offline";
+        connectBtn.disabled = false;
+        disconnectBtn.disabled = true;
+      };
+
+      ws.onerror = (err) => log("⚠️ Erro WebSocket: " + err.message);
+    }
+
+    function disconnectWS() {
+      if (ws) {
+        ws.close();
+        ws = null;
+      }
+    }
+
+    // 🔹 Abrir relé
+    function sendOpenCommand(id) {
+      const ctrl = controllers.find(c => c.Id === id);
+      if (!ctrl?.Ativo) return log(`🚫 Dispositivo ${id} inativo.`);
+      const input = document.getElementById(`time-${id}`);
+      const segundos = parseInt(input.value) || 0;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return log("❌ WS não conectado.");
+      ws.send(JSON.stringify({ type: "command", payload: { Id: id, action: "abrir", tempo: segundos } }));
+      log(`🚀 Enviado comando 'abrir' para ${id} (${segundos}s).`);
+    }
+
+    function toggleStatusCommand(id) {
+      const ctrl = controllers.find(c => c.Id === id);
+      if (!ctrl?.Ativo) return log(`🚫 Dispositivo ${id} inativo.`);
+      if (!ws || ws.readyState !== WebSocket.OPEN) return log("❌ WS não conectado.");
+      ws.send(JSON.stringify({ type: "command", payload: { Id: id, action: "toggle_status" } }));
+      log(`🚀 Enviado comando 'abrir' para ${id} (${segundos}s).`);
+    }
+
+    // 🔹 Fechar relé
+    function sendCloseCommand(id) {
+      const ctrl = controllers.find(c => c.Id === id);
+      if (!ctrl?.Ativo) return log(`🚫 Dispositivo ${id} inativo.`);
+      if (!ws || ws.readyState !== WebSocket.OPEN) return log("❌ WS não conectado.");
+      ws.send(JSON.stringify({ type: "command", payload: { Id: id, action: "fechar" } }));
+      log(`🛑 Enviado comando 'fechar' para ${id}.`);
+    }
+
+    loginBtn.addEventListener("click", login);
+    connectBtn.addEventListener("click", connectWS);
+    disconnectBtn.addEventListener("click", disconnectWS);
+  </script>
+</body>
+</html>
